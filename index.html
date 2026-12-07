@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>AIR HANDS - test</title>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;
+  font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;-webkit-user-select:none;user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:16px;padding:24px;text-align:center;background:radial-gradient(circle at 50% 30%,#14233f,#05070d 70%)}
+#start h1{margin:0;font-size:40px;letter-spacing:4px}
+#start p{margin:0;max-width:320px;line-height:1.5;color:#b9c6dd;font-size:16px}
+#start ol{margin:0;padding-left:22px;text-align:left;max-width:300px;line-height:1.7;color:#dfe8f7;font-size:16px}
+#go{margin-top:8px;padding:18px 54px;font-size:22px;font-weight:700;border:0;border-radius:999px;
+  background:#3aa0ff;color:#fff;letter-spacing:2px}
+#go:active{transform:scale(.97)}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="start">
+  <h1>AIR HANDS</h1>
+  <p>Test: see your room, use your hand in the air.</p>
+  <ol>
+    <li>Tap START and allow the camera.</li>
+    <li>Hold the phone in front of your face.</li>
+    <li>Put one hand in view.</li>
+    <li>Touch thumb + finger together = click.</li>
+  </ol>
+  <button id="go">START</button>
+</div>
+
+<script type="module">
+// ---------- small math ----------
+const lerp=(a,b,t)=>a+(b-a)*t, clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const qmul=(a,b)=>[
+  a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+  a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+  a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+  a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qconj=q=>[-q[0],-q[1],-q[2],q[3]];
+function qrot(q,v){
+  const x=q[0],y=q[1],z=q[2],w=q[3];
+  const tx=2*(y*v[2]-z*v[1]), ty=2*(z*v[0]-x*v[2]), tz=2*(x*v[1]-y*v[0]);
+  return [v[0]+w*tx+(y*tz-z*ty), v[1]+w*ty+(z*tx-x*tz), v[2]+w*tz+(x*ty-y*tx)];
+}
+// phone tilt sensor -> camera rotation (Y up, camera looks down -Z)
+function fromSensor(alpha,beta,gamma,orient){
+  const x=beta,y=alpha,z=-gamma;
+  const c1=Math.cos(x/2),c2=Math.cos(y/2),c3=Math.cos(z/2),s1=Math.sin(x/2),s2=Math.sin(y/2),s3=Math.sin(z/2);
+  let q=[s1*c2*c3+c1*s2*s3, c1*s2*c3-s1*c2*s3, c1*c2*s3-s1*s2*c3, c1*c2*c3+s1*s2*s3];
+  q=qmul(q,[-Math.SQRT1_2,0,0,Math.SQRT1_2]);
+  return qmul(q,[0,0,Math.sin(-orient/2),Math.cos(-orient/2)]);
+}
+
+// ---------- state ----------
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const eye=document.createElement('canvas'), ectx=eye.getContext('2d');
+const video=document.createElement('video'); video.playsInline=true; video.muted=true;
+let g=ctx, SW=1, SH=1, fS=1;                 // current drawing target, its size, focal length in px
+let vr=false, mode='draw', running=false;
+let hasCam=false, mirror=false, mouseHand=false, hasGyro=false;
+let q=[0,0,0,1];
+let landmarker=null, status='Loading hand tracking...';
+let fps=0, infMs=0, fpsN=0, fpsT=0, lastVT=-1;
+const HFOV=66*Math.PI/180;
+const hand={seen:false,sx:0,sy:0,d:.45,pinch:false,last:0,w:[0,0,-.45]};
+let prevPinch=false, skipStroke=false;
+const COLORS=['#4db5ff','#ff5fa8','#ffd93b','#5dff9b','#ffffff','#ff7a3d'];
+let strokes=[], cur=null, colorI=0;
+const game={score:0,best:+(localStorage.getItem('airhands_best')||0),t0:0,over:true,bubbles:[],parts:[]};
+let actx=null;
+
+// ---------- sound ----------
+function beep(f0,f1,dur,vol){
+  if(!actx) return;
+  const o=actx.createOscillator(), a=actx.createGain(), t=actx.currentTime;
+  o.frequency.setValueAtTime(f0,t); o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  a.gain.setValueAtTime(vol,t); a.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(a).connect(actx.destination); o.start(t); o.stop(t+dur);
+}
+
+// ---------- layout ----------
+function resize(){
+  const dpr=Math.min(devicePixelRatio||1,2);
+  let w=innerWidth*dpr, h=innerHeight*dpr;
+  const k=Math.min(1,1600/Math.max(w,h));
+  cv.width=Math.max(2,Math.round(w*k)); cv.height=Math.max(2,Math.round(h*k));
+  if(vr){ eye.width=Math.floor(cv.width/2); eye.height=cv.height; g=ectx; SW=eye.width; SH=eye.height; }
+  else  { g=ctx; SW=cv.width; SH=cv.height; }
+}
+addEventListener('resize',resize); resize();
+
+function videoMap(){                         // how the camera picture covers the view
+  const VW=video.videoWidth||SW, VH=video.videoHeight||SH;
+  const s=Math.max(SW/VW,SH/VH);
+  fS=(Math.max(VW,VH)/2)/Math.tan(HFOV/2)*s;
+  return {VW,VH,s,ox:(SW-VW*s)/2,oy:(SH-VH*s)/2};
+}
+function project(p){
+  const c=qrot(qconj(q),p); if(c[2]>-0.05) return null;
+  const z=-c[2]; return {x:SW/2+fS*c[0]/z, y:SH/2-fS*c[1]/z, z};
+}
+function toWorld(sx,sy,d){ return qrot(q,[(sx-SW/2)/fS*d, -(sy-SH/2)/fS*d, -d]); }
+
+function buttons(){
+  const names=mode==='draw'?['DRAW','POP','UNDO','CLEAR',vr?'EXIT':'VR']:['DRAW','POP',vr?'EXIT':'VR'];
+  const n=names.length, bw=Math.min(SW*0.94/n,SH*0.26), bh=clamp(bw*0.55,30,SH*0.08), gap=bw*0.1;
+  const x0=(SW-n*bw)/2, y=SH*(vr?0.72:0.9)-bh/2;
+  return names.map((t,i)=>({t,x:x0+i*bw+gap/2,y,w:bw-gap,h:bh}));
+}
+function hitButton(x,y,pad){
+  for(const b of buttons()){
+    const px=b.w*pad, py=b.h*pad;
+    if(x>b.x-px&&x<b.x+b.w+px&&y>b.y-py&&y<b.y+b.h+py) return b;
+  }
+  return null;
+}
+function press(t){
+  beep(900,1400,.06,.12);
+  if(t==='DRAW') mode='draw';
+  else if(t==='POP'){ mode='pop'; newGame(performance.now()); }
+  else if(t==='UNDO') strokes.pop();
+  else if(t==='CLEAR') strokes=[];
+  else if(t==='VR'||t==='EXIT') setVR(!vr);
+}
+async function setVR(on){
+  vr=on; resize();
+  try{
+    if(on){ if(!document.fullscreenElement) await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); }
+    else screen.orientation.unlock();
+  }catch(e){}
+  resize();
+}
+
+// ---------- hand ----------
+function setHand(sx,sy,d,ratio,now){
+  if(ratio==null||!hand.seen||now-hand.last>400){ hand.sx=sx; hand.sy=sy; hand.d=d; }
+  else { hand.sx=lerp(hand.sx,sx,.6); hand.sy=lerp(hand.sy,sy,.6); hand.d=lerp(hand.d,d,.2); }
+  hand.seen=true; hand.last=now;
+  if(ratio!=null){ if(!hand.pinch&&ratio<0.32) hand.pinch=true; else if(hand.pinch&&ratio>0.5) hand.pinch=false; }
+  hand.w=toWorld(hand.sx,hand.sy,hand.d);
+}
+function track(now){
+  if(!landmarker||!hasCam||video.readyState<2||video.currentTime===lastVT) return;
+  lastVT=video.currentTime;
+  const t0=performance.now();
+  let r; try{ r=landmarker.detectForVideo(video,t0); }catch(e){ return; }
+  infMs=infMs?lerp(infMs,performance.now()-t0,.15):performance.now()-t0;
+  fpsN++; if(now-fpsT>1000){ fps=fpsN*1000/(now-fpsT); fpsN=0; fpsT=now; }
+  const L=r.landmarks&&r.landmarks[0];
+  if(!L) return;
+  const m=videoMap();
+  const P=i=>({x:L[i].x*m.VW,y:L[i].y*m.VH});
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const p0=P(0),p4=P(4),p8=P(8),p9=P(9);
+  const palm=Math.max(1,dist(p0,p9));
+  const d=clamp((fS/m.s)*0.09/palm,0.15,0.9);
+  let sx=m.ox+p8.x*m.s; if(mirror) sx=SW-sx;
+  setHand(sx,m.oy+p8.y*m.s,d,dist(p4,p8)/palm,now);
+}
+
+function update(now){
+  if(hand.seen&&!mouseHand&&now-hand.last>250){ hand.seen=false; hand.pinch=false; }
+  const down=hand.seen&&hand.pinch;
+  if(down&&!prevPinch){                       // pinch started
+    const b=hitButton(hand.sx,hand.sy,.2);
+    if(b){ press(b.t); skipStroke=true; }
+    else{
+      skipStroke=false; beep(500,700,.04,.06);
+      if(mode==='draw'){ cur={c:COLORS[colorI++%COLORS.length],pts:[hand.w.slice()]}; strokes.push(cur); }
+      else if(game.over) newGame(now);
+    }
+  }
+  if(down&&cur&&!skipStroke&&mode==='draw'){
+    const a=cur.pts[cur.pts.length-1], w=hand.w;
+    if(Math.hypot(w[0]-a[0],w[1]-a[1],w[2]-a[2])>0.006) cur.pts.push(w.slice());
+    let total=0; for(const s of strokes) total+=s.pts.length;
+    if(total>3500) strokes.shift();
+  }
+  if(!down) cur=null;
+  prevPinch=down;
+  if(mode==='pop') updateGame(now);
+}
+
+// ---------- pop game ----------
+function newGame(now){
+  game.score=0; game.t0=now; game.over=false; game.bubbles=[]; game.parts=[];
+  for(let i=0;i<6;i++) spawn(now+i*300);
+}
+function spawn(at){
+  const yr=hasGyro?0.75:Math.atan(SW/2/fS)*0.75, pr=hasGyro?0.4:Math.atan(SH/2/fS)*0.6;
+  const yaw=(Math.random()*2-1)*yr, pit=(Math.random()*2-1)*pr+(hasGyro?0.05:0.08), dist=.4+Math.random()*.2;
+  const c=[Math.sin(yaw)*Math.cos(pit)*dist, Math.sin(pit)*dist, -Math.cos(yaw)*Math.cos(pit)*dist];
+  game.bubbles.push({p:qrot(q,c),r:.03+Math.random()*.015,hue:Math.random()*360,born:at,ph:Math.random()*6.28});
+}
+function updateGame(now){
+  if(game.over) return;
+  if(now-game.t0>45000){
+    game.over=true; game.bubbles=[];
+    if(game.score>game.best){ game.best=game.score; localStorage.setItem('airhands_best',game.best); }
+    beep(400,900,.4,.15); return;
+  }
+  for(let i=game.bubbles.length-1;i>=0;i--){
+    const b=game.bubbles[i]; if(now<b.born) continue;
+    if(now-b.born>10000){ game.bubbles.splice(i,1); spawn(now); continue; }
+    const s=project(b.p); if(!s||!hand.seen) continue;
+    const rp=fS*b.r/s.z;
+    if(Math.hypot(hand.sx-s.x,hand.sy-s.y)<rp*1.25&&Math.abs(s.z-hand.d)<0.3){
+      game.score++; beep(900,250,.12,.2);
+      for(let k=0;k<14;k++){ const a=Math.random()*6.28,v=rp*(.03+Math.random()*.08);
+        game.parts.push({x:s.x,y:s.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:1,hue:b.hue}); }
+      game.bubbles.splice(i,1); spawn(now+400);
+    }
+  }
+}
+
+// ---------- drawing ----------
+function txt(s,x,y,size,align,color){
+  g.font='700 '+Math.round(size)+'px system-ui,sans-serif'; g.textAlign=align||'center'; g.textBaseline='middle';
+  g.lineWidth=size*.2; g.strokeStyle='rgba(0,0,0,.55)'; g.lineJoin='round'; g.strokeText(s,x,y);
+  g.fillStyle=color||'#fff'; g.fillText(s,x,y);
+}
+function drawStrokes(){
+  g.lineCap='round'; g.lineJoin='round';
+  for(const s of strokes){
+    let prev=null;
+    for(const p of s.pts){
+      const a=project(p);
+      if(a&&prev){
+        const w=clamp(fS*0.011/((a.z+prev.z)/2),1.5,60);
+        g.strokeStyle=s.c; g.globalAlpha=.28; g.lineWidth=w*2.2;
+        g.beginPath(); g.moveTo(prev.x,prev.y); g.lineTo(a.x,a.y); g.stroke();
+        g.globalAlpha=1; g.lineWidth=w;
+        g.beginPath(); g.moveTo(prev.x,prev.y); g.lineTo(a.x,a.y); g.stroke();
+      }
+      prev=a;
+    }
+    if(s.pts.length===1){ const a=project(s.pts[0]); if(a){ g.fillStyle=s.c; g.beginPath(); g.arc(a.x,a.y,clamp(fS*0.008/a.z,2,40),0,7); g.fill(); } }
+  }
+  g.globalAlpha=1;
+}
+function drawGame(now){
+  for(const b of game.bubbles){
+    if(now<b.born) continue;
+    const bob=[b.p[0],b.p[1]+Math.sin(now/700+b.ph)*.012,b.p[2]];
+    const s=project(bob); if(!s) continue;
+    const grow=clamp((now-b.born)/250,0,1), r=fS*b.r/s.z*grow;
+    if(r<1) continue;
+    const gr=g.createRadialGradient(s.x-r*.35,s.y-r*.35,r*.1,s.x,s.y,r);
+    gr.addColorStop(0,'hsla('+b.hue+',100%,92%,.95)'); gr.addColorStop(.5,'hsla('+b.hue+',95%,62%,.75)'); gr.addColorStop(1,'hsla('+b.hue+',95%,45%,.9)');
+    g.fillStyle=gr; g.beginPath(); g.arc(s.x,s.y,r,0,7); g.fill();
+    g.strokeStyle='rgba(255,255,255,.8)'; g.lineWidth=Math.max(1,r*.06); g.stroke();
+  }
+  for(let i=game.parts.length-1;i>=0;i--){
+    const p=game.parts[i]; p.x+=p.vx; p.y+=p.vy; p.vy+=SH*.0004; p.life-=.035;
+    if(p.life<=0){ game.parts.splice(i,1); continue; }
+    g.globalAlpha=p.life; g.fillStyle='hsl('+p.hue+',100%,70%)'; g.beginPath(); g.arc(p.x,p.y,SH*.008*p.life+1,0,7); g.fill();
+  }
+  g.globalAlpha=1;
+  const u=Math.min(SW,SH), top=SH*(vr?.26:.1);
+  if(game.over){
+    txt(game.t0?'SCORE '+game.score:'POP THE BUBBLES',SW/2,SH*.42,u*.09);
+    txt(game.t0?'BEST '+game.best:'touch them with your finger',SW/2,SH*.42+u*.09,u*.045,'center','#ffd93b');
+    txt('pinch to start',SW/2,SH*.42+u*.17,u*.045,'center','#9fd0ff');
+  }else{
+    txt(game.score+'',SW/2,top+u*.06,u*.1);
+    txt(Math.ceil((45000-(now-game.t0))/1000)+' s',SW/2,top+u*.14,u*.04,'center','#ffd93b');
+  }
+}
+function drawHUD(now){
+  const u=Math.min(SW,SH);
+  for(const b of buttons()){
+    const on=(b.t==='DRAW'&&mode==='draw')||(b.t==='POP'&&mode==='pop');
+    const hov=hand.seen&&hitButton(hand.sx,hand.sy,.2)===null?false:(hand.seen&&hitButton(hand.sx,hand.sy,.2).t===b.t);
+    g.fillStyle=on?'rgba(58,160,255,.85)':hov?'rgba(255,255,255,.4)':'rgba(10,16,28,.6)';
+    g.strokeStyle=hov?'#fff':'rgba(255,255,255,.55)'; g.lineWidth=Math.max(1.5,b.h*.05);
+    const r=b.h/2; g.beginPath();
+    g.moveTo(b.x+r,b.y); g.arcTo(b.x+b.w,b.y,b.x+b.w,b.y+b.h,r); g.arcTo(b.x+b.w,b.y+b.h,b.x,b.y+b.h,r);
+    g.arcTo(b.x,b.y+b.h,b.x,b.y,r); g.arcTo(b.x,b.y,b.x+b.w,b.y,r); g.closePath(); g.fill(); g.stroke();
+    txt(b.t,b.x+b.w/2,b.y+b.h/2+1,Math.min(b.h*.42,b.w/(b.t.length*.72)));
+  }
+  // lag line
+  let line, col='#fff';
+  if(mouseHand) line=hasCam?'Hand tracking did not load - drag on screen instead':'No camera - demo: drag with mouse or finger';
+  else if(!landmarker) line=status;
+  else if(!fps) line='Show one hand to the camera';
+  else{
+    const word=fps>=24?'SMOOTH':fps>=15?'OK':'LAGGY'; col=fps>=24?'#5dff9b':fps>=15?'#ffd93b':'#ff6b6b';
+    line='HAND '+Math.round(fps)+' fps  '+Math.round(infMs)+' ms  '+word;
+  }
+  txt(line,SW/2,SH*(vr?.2:.035)+u*.02,u*(vr?.032:.036),'center',col);
+  if(mode==='draw'&&!strokes.length) txt('Pinch and move your hand to draw in the air',SW/2,SH*.5,u*.042,'center','#cfe6ff');
+  // pointer
+  if(hand.seen){
+    const r=clamp(fS*0.012/hand.d,6,60);
+    g.lineWidth=Math.max(2,r*.22); g.strokeStyle='rgba(0,0,0,.5)'; g.beginPath(); g.arc(hand.sx,hand.sy,r+g.lineWidth*.6,0,7); g.stroke();
+    g.strokeStyle=hand.pinch?'#ffd93b':'#fff'; g.beginPath(); g.arc(hand.sx,hand.sy,r,0,7); g.stroke();
+    if(hand.pinch){ g.fillStyle='#ffd93b'; g.beginPath(); g.arc(hand.sx,hand.sy,r*.55,0,7); g.fill(); }
+  }
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  const m=videoMap();
+  track(now); update(now);
+  if(hasCam&&video.readyState>=2){
+    if(mirror){ g.save(); g.translate(SW,0); g.scale(-1,1); g.drawImage(video,m.ox,m.oy,m.VW*m.s,m.VH*m.s); g.restore(); }
+    else g.drawImage(video,m.ox,m.oy,m.VW*m.s,m.VH*m.s);
+  }else{
+    const gr=g.createLinearGradient(0,0,0,SH); gr.addColorStop(0,'#0b1730'); gr.addColorStop(1,'#04060b');
+    g.fillStyle=gr; g.fillRect(0,0,SW,SH);
+  }
+  drawStrokes();
+  if(mode==='pop') drawGame(now);
+  drawHUD(now);
+  if(vr){
+    ctx.drawImage(eye,0,0); ctx.drawImage(eye,SW,0);
+    ctx.fillStyle='#000'; ctx.fillRect(SW-2,0,4,SH);
+  }
+}
+
+// ---------- input ----------
+function evPos(e){
+  let x=e.clientX/innerWidth*cv.width, y=e.clientY/innerHeight*cv.height;
+  if(vr&&x>=SW) x-=SW;
+  return {x,y};
+}
+cv.addEventListener('pointerdown',e=>{
+  if(!running) return;
+  const p=evPos(e), b=hitButton(p.x,p.y,.1);
+  if(b){ press(b.t); return; }
+  if(mouseHand){ hand.pinch=true; setHand(p.x,p.y,.45,null,performance.now()); hand.sx=p.x; hand.sy=p.y; hand.w=toWorld(p.x,p.y,.45); }
+  else if(vr) setVR(false);
+});
+cv.addEventListener('pointermove',e=>{ if(running&&mouseHand){ const p=evPos(e); setHand(p.x,p.y,.45,null,performance.now()); } });
+addEventListener('pointerup',()=>{ if(mouseHand) hand.pinch=false; });
+addEventListener('deviceorientation',e=>{
+  if(e.alpha==null) return;
+  const d=Math.PI/180;
+  q=fromSensor(e.alpha*d,e.beta*d,e.gamma*d,((screen.orientation&&screen.orientation.angle)||0)*d);
+  hasGyro=true;
+});
+
+// ---------- start ----------
+async function loadModel(){
+  try{
+    const mp=await import('./mp/vision_bundle.mjs');
+    const files=await mp.FilesetResolver.forVisionTasks('./mp/wasm');
+    const make=d=>mp.HandLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:'./mp/hand_landmarker.task',delegate:d},runningMode:'VIDEO',numHands:1});
+    try{ landmarker=await make('GPU'); }catch(e){ landmarker=await make('CPU'); }
+  }catch(e){ console.error(e); mouseHand=true; }
+}
+async function start(){
+  document.getElementById('start').style.display='none';
+  try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){}
+  try{ await navigator.wakeLock.request('screen'); }catch(e){}
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,
+      video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
+    video.srcObject=stream; await video.play();
+    mirror=stream.getVideoTracks()[0].getSettings().facingMode!=='environment';
+    hasCam=true;
+  }catch(e){ hasCam=false; mouseHand=true; }
+  if(hasCam) loadModel();
+  running=true; fpsT=performance.now();
+  requestAnimationFrame(frame);
+}
+document.getElementById('go').addEventListener('click',start);
+</script>
+</body>
+</html>
