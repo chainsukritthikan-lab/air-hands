@@ -8,8 +8,9 @@
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;
   font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;-webkit-user-select:none;user-select:none}
-canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
-#ov{position:fixed;inset:0;pointer-events:none;display:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:1}
+#vid{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none;z-index:0;background:#000}
+#ov{position:fixed;inset:0;pointer-events:none;display:none;z-index:2}
 #top{position:absolute;top:calc(8px + env(safe-area-inset-top));left:0;right:0;text-align:center;font-size:13px;font-weight:700;
   text-shadow:0 1px 3px #000,0 0 6px #000}
 #hint{position:absolute;top:38%;left:8%;right:8%;text-align:center;font-size:18px;font-weight:700;line-height:1.4;
@@ -30,9 +31,11 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
 #go{margin-top:6px;padding:18px 48px;font-size:21px;font-weight:700;border:0;border-radius:999px;background:#3aa0ff;color:#fff;letter-spacing:2px}
 #go:disabled{opacity:.5}
 #note{color:#ffd93b !important}
+#go2{background:none;border:2px solid #6f86ad;color:#cfe0ff;border-radius:999px;padding:12px 26px;font-size:15px;font-weight:700;display:none}
 </style>
 </head>
 <body>
+<video id="vid" playsinline muted></video>
 <div id="ov">
   <div id="top"></div>
   <div id="hint"></div>
@@ -58,6 +61,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
     <li>Use your hand: thumb + finger together = click.<br>Or just tap the screen.</li>
   </ol>
   <button id="go" disabled>...</button>
+  <button id="go2">SIMPLE CAMERA MODE</button>
   <p id="note"></p>
 </div>
 
@@ -242,7 +246,8 @@ function beep(f0,f1,dur,vol){
 }
 
 // ---------- UI ----------
-let mode='build', sizeI=0, rot=false, colorI=0, placing=true, inXR=false, orb=0.5, clearArm=0;
+let mode='build', sizeI=0, rot=false, colorI=0, placing=true, inXR=false, camMode=false, mirror=false, hasGyro=false, orb=0.5, clearArm=0, startT=0;
+const vid=$('vid'), camQ=new THREE.Quaternion();
 let flipY=localStorage.getItem('airhands_flip')==='1';
 function ui(){
   for(const b of document.querySelectorAll('[data-mode]')) b.classList.toggle('on',b.dataset.mode===mode);
@@ -251,7 +256,7 @@ function ui(){
   const show=(id,v)=>$(id).style.display=v?'':'none';
   show('size',mode==='build'); show('turn',mode==='build'); show('color',mode==='build'||mode==='draw');
   show('undo',mode==='draw'||mode==='build'); show('reset',mode==='smash'); show('clear',mode!=='smash');
-  show('move',inXR&&mode==='build'); show('flip',inXR&&handCam); show('orbL',!inXR); show('orbR',!inXR);
+  show('move',(inXR||camMode)&&mode==='build'); show('flip',inXR&&handCam); show('orbL',!inXR&&!camMode); show('orbR',!inXR&&!camMode);
   $('clear').textContent=performance.now()<clearArm?'SURE?':'CLEAR';
 }
 function setMode(m){
@@ -292,7 +297,7 @@ cvEl.addEventListener('pointermove',mSet);
 addEventListener('pointerup',()=>{ if(mDown){ mDown=false; mAct=true; } });
 
 // ---------- hand tracking from the AR camera ----------
-let landmarker=null, handCam=false, glBinding=null, cap=null, frameN=0, hFps=0, hN=0, hT=0;
+let landmarker=null, handCam=false, glBinding=null, cap=null, frameN=0, hFps=0, hN=0, hT=0, lastVT=-1;
 async function loadModel(){
   try{
     const mp=await import('./mp/vision_bundle.mjs');
@@ -344,14 +349,28 @@ function trackHand(session,view,now){
   let r; try{ r=landmarker.detectForVideo(img,performance.now()); }catch(e){ return; }
   hN++; if(now-hT>1000){ hFps=hN*1000/(now-hT); hN=0; hT=now; }
   const L=r.landmarks&&r.landmarks[0]; if(!L) return;
-  const P=view.projectionMatrix;
-  const tn=i=>{ const ly=flipY?1-L[i].y:L[i].y; return [((2*L[i].x-1)+P[8])/P[0],((1-2*ly)+P[9])/P[5]]; };
+  applyHand(L,view.projectionMatrix,_vm.fromArray(view.transform.matrix),i=>[2*L[i].x-1,1-2*(flipY?1-L[i].y:L[i].y)],now);
+}
+function trackVideo(now){
+  if(!landmarker||vid.readyState<2||vid.currentTime===lastVT) return;
+  lastVT=vid.currentTime;
+  let r; try{ r=landmarker.detectForVideo(vid,performance.now()); }catch(e){ return; }
+  if(!handCam){ handCam=true; ui(); }
+  hN++; if(now-hT>1000){ hFps=hN*1000/(now-hT); hN=0; hT=now; }
+  const L=r.landmarks&&r.landmarks[0]; if(!L) return;
+  const vw=vid.videoWidth, vh=vid.videoHeight, s=Math.max(innerWidth/vw,innerHeight/vh), ox=(innerWidth-vw*s)/2, oy=(innerHeight-vh*s)/2;
+  applyHand(L,camera.projectionMatrix.elements,camera.matrixWorld,i=>{
+    let x=(ox+L[i].x*vw*s)/innerWidth*2-1; if(mirror) x=-x;
+    return [x,1-(oy+L[i].y*vh*s)/innerHeight*2]; },now);
+}
+function applyHand(L,P,mat,ndc,now){
+  const tn=i=>{ const n=ndc(i); return [(n[0]+P[8])/P[0],(n[1]+P[9])/P[5]]; };
   const a=tn(0), b=tn(9), i8=tn(8), t4=tn(4);
   const palm=Math.max(1e-4,Math.hypot(a[0]-b[0],a[1]-b[1]));
   const d=clamp(.09/palm,.12,.9), ratio=Math.hypot(i8[0]-t4[0],i8[1]-t4[1])/palm;
   const fresh=!hand.seen;
   hand.d=fresh?d:hand.d+(d-hand.d)*.25;
-  _tp.set(i8[0]*hand.d,i8[1]*hand.d,-hand.d).applyMatrix4(_vm.fromArray(view.transform.matrix));
+  _tp.set(i8[0]*hand.d,i8[1]*hand.d,-hand.d).applyMatrix4(mat);
   if(fresh) hand.tip.copy(_tp); else hand.tip.lerp(_tp,.6);
   hand.seen=true; hand.last=now;
   if(!hand.pinch&&ratio<.32){ hand.pinch=true; hand.start=true; } else if(hand.pinch&&ratio>.5) hand.pinch=false;
@@ -387,24 +406,39 @@ function loop(now,frame){
       ptr.down=hand.pinch; ptr.act=hand.start; }
     tipDot.visible=hand.seen&&!tDown; if(tipDot.visible){ tipDot.position.copy(hand.tip); tipDot.material.color.set(hand.pinch?0xffd93b:0xffffff); }
   }else{
-    const c=new V3(0,.06,0);
-    camera.position.set(Math.sin(orb)*.8,.42,Math.cos(orb)*.8); camera.lookAt(c); camera.updateMatrixWorld();
-    camPos.copy(camera.position);
-    if(mIn){ ray.setFromCamera(mNDC,camera); ptr.active=true; ptr.o.copy(ray.ray.origin); ptr.d.copy(ray.ray.direction);
-      ptr.tip.copy(ptr.o).addScaledVector(ptr.d,.75); ptr.down=mDown; ptr.act=mAct; }
-    if(placing) placeBoard(new V3(0,0,0),0);
+    if(camMode){
+      camera.position.set(0,0,0); camera.quaternion.copy(camQ);
+      if(vid.videoWidth){ const vw=vid.videoWidth, vh=vid.videoHeight, s=Math.max(innerWidth/vw,innerHeight/vh);
+        const f=(Math.max(vw,vh)/2)/Math.tan(33*Math.PI/180)*s, fov=2*Math.atan(innerHeight/2/f)*180/Math.PI;
+        if(Math.abs(fov-camera.fov)>.01){ camera.fov=fov; camera.updateProjectionMatrix(); } }
+      camera.updateMatrixWorld(); camPos.copy(camera.position); camera.getWorldDirection(camDir);
+      if((frameN++&1)===0) trackVideo(now);
+      if(hand.seen&&now-hand.last>350){ hand.seen=false; hand.pinch=false; }
+    }else{
+      camera.position.set(Math.sin(orb)*.8,.42,Math.cos(orb)*.8); camera.lookAt(new V3(0,.06,0)); camera.updateMatrixWorld();
+      camPos.copy(camera.position);
+    }
+    const touch=mDown||mAct;
+    if(touch||(mIn&&!camMode)){ ray.setFromCamera(mNDC,camera); ptr.active=true; ptr.o.copy(ray.ray.origin); ptr.d.copy(ray.ray.direction);
+      ptr.tip.copy(ptr.o).addScaledVector(ptr.d,camMode?.4:.75); ptr.down=mDown; ptr.act=mAct; }
+    else if(camMode&&hand.seen){ ptr.active=true; ptr.o.copy(camPos); ptr.tip.copy(hand.tip); ptr.d.copy(hand.tip).sub(camPos).normalize();
+      ptr.down=hand.pinch; ptr.act=hand.start; }
+    tipDot.visible=camMode&&hand.seen&&!touch; if(tipDot.visible){ tipDot.position.copy(hand.tip); tipDot.material.color.set(hand.pinch?0xffd93b:0xffffff); }
+    if(placing&&!camMode) placeBoard(new V3(0,0,0),0);
+    if(placing&&camMode&&!hasGyro&&now-startT>1500) placeBoard(new V3(0,-.25,-.6),0);
   }
   tAct=false; mAct=false; hand.start=false;
 
   let hint='';
-  if(placing&&session){
+  if(placing&&(session||camMode)){
     let got=false;
     if(hitSrc&&frame&&ref){ const hr=frame.getHitTestResults(hitSrc);
       if(hr.length){ const hp=hr[0].getPose(ref); if(hp){ reticle.position.setFromMatrixPosition(_vm.fromArray(hp.transform.matrix)); got=true; } } }
+    if(!got&&camMode&&camDir.y<-.08){ reticle.position.copy(camPos).addScaledVector(camDir,Math.min(1.5,.4/-camDir.y)); got=true; }
     if(!got){ const f=new V3(camDir.x,0,camDir.z); if(f.lengthSq()<1e-4) f.set(0,0,-1); f.normalize();
-      reticle.position.copy(camPos).addScaledVector(f,.6); reticle.position.y=camPos.y-.5; }
+      reticle.position.copy(camPos).addScaledVector(f,.6); reticle.position.y=camPos.y-(camMode?.4:.5); }
     reticle.visible=true; ghost.visible=false; hl.visible=false;
-    hint='Point at the floor or a table, then tap the screen';
+    hint=camMode?'Point down at a table or the floor, then tap the screen':'Point at the floor or a table, then tap the screen';
     if(ptr.act) placeBoard(reticle.position,Math.atan2(-camDir.x,-camDir.z));
   }else if(boardSet){
     const hit=ptr.active&&mode!=='draw'?castLocal(ptr.o,ptr.d):null;
@@ -417,7 +451,7 @@ function loop(now,frame){
         ghost.material.color.set(COLORS[colorI]);
         if(ptr.act) addBrick(t,colorI);
       }
-      if(!bricks.length&&!hint) hint=inXR?'Aim at the green plate. Pinch or tap to put a brick':'Click on the green plate to put a brick';
+      if(!bricks.length&&!hint) hint=(inXR||camMode)?'Aim at the green plate. Pinch or tap to put a brick':'Click on the green plate to put a brick';
     }else if(mode==='erase'){
       const b=hit&&hit.brick;
       if(b){ hl.visible=true; hl.scale.set(b.w*U+.003,H+.003,b.d*U+.003); hl.position.set((b.x+b.w/2)*U,b.y*H+H/2,(b.z+b.d/2)*U);
@@ -434,7 +468,7 @@ function loop(now,frame){
             if(pushDot(x,y,z,colorI)) p.push(x,y,z); }
         }
       }else if(curStroke){ curStroke=null; save(); }
-      if(!strokes.length) hint=inXR?'Pinch and move your hand to draw. Then walk around it':'Hold the mouse button and move to draw';
+      if(!strokes.length) hint=inXR?'Pinch and move your hand to draw. Then walk around it':camMode?'Pinch and move your hand to draw. Then look around':'Hold the mouse button and move to draw';
     }else if(mode==='smash'){
       if(ptr.active&&ptr.act){ const h=castLocal(ptr.o,ptr.d);
         _inv.copy(board.matrixWorld).invert(); const o=ptr.o.clone().applyMatrix4(_inv), d=ptr.d.clone().transformDirection(_inv); shoot(o,d); }
@@ -445,7 +479,8 @@ function loop(now,frame){
   stepPhysics(dt);
   if(hintEl.textContent!==hint) hintEl.textContent=hint;
   if(!errShown){
-    const s=!inXR?'DEMO - no AR on this device':handCam?(hFps?'HAND '+Math.round(hFps)+' fps':'HAND ...'):'Tap the screen to use it';
+    const hs=handCam?(hFps?'HAND '+Math.round(hFps)+' fps':'HAND ...'):landmarker?'show your hand or tap':'tap the screen (hand loading)';
+    const s=inXR?'AR  -  '+hs:camMode?'CAMERA  -  '+hs:'DEMO - no camera';
     if(topEl.textContent!==s) topEl.textContent=s;
   }
   renderer.render(scene,camera);
@@ -455,18 +490,21 @@ function loop(now,frame){
 let arOK=false;
 (async()=>{
   try{ arOK=!!(navigator.xr&&await navigator.xr.isSessionSupported('immersive-ar')); }catch(e){}
-  $('go').disabled=false; $('go').textContent=arOK?'START':'START DEMO';
-  if(!arOK) $('note').textContent='This device cannot do walk-around AR in the browser. On an Android phone: use Chrome and install "Google Play Services for AR" from the Play Store, then reload.';
+  $('go').disabled=false; $('go').textContent='START';
+  if(arOK) $('go2').style.display='block';
+  else $('note').textContent='Walk-around AR is not on this phone, so this uses camera mode: look around, but stand in one place.';
 })();
 load(); ui();
-async function start(){
+async function start(simple){
   try{ actx=actx||new (window.AudioContext||window.webkitAudioContext)(); }catch(e){}
-  if(arOK){
+  startT=performance.now(); handCam=false; hFps=0;
+  if(arOK&&simple!==true){
     let session;
     try{
       session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['local'],
         optionalFeatures:['hit-test','dom-overlay','camera-access'],domOverlay:{root:ov}});
-    }catch(e){ $('note').textContent='AR did not start: '+e.message; return; }
+    }catch(e){ $('note').textContent='AR did not start: '+e.message+'. Try SIMPLE CAMERA MODE.'; return; }
+    camMode=false; vid.style.display='none';
     renderer.xr.setReferenceSpaceType('local');
     await renderer.xr.setSession(session);
     inXR=true; scene.background=null; glBinding=null; cap=null; handCam=false; hitSrc=null;
@@ -474,17 +512,36 @@ async function start(){
     if(savedBoard&&(bricks.length||strokes.length)){ placeBoard(new V3().fromArray(savedBoard.p),savedBoard.yaw); backUntil=performance.now()+6000; }
     session.addEventListener('selectstart',e=>{ tSrc=e.inputSource; tDown=true; });
     session.addEventListener('selectend',()=>{ if(tDown){ tDown=false; tAct=true; } });
-    session.addEventListener('end',()=>{ inXR=false; $('start').style.display='flex'; ov.style.display='none'; if(mode==='smash') setMode('build'); });
+    session.addEventListener('end',()=>{ inXR=false; renderer.setAnimationLoop(null); $('start').style.display='flex'; ov.style.display='none'; if(mode==='smash') setMode('build'); });
     try{ const vs=await session.requestReferenceSpace('viewer'); hitSrc=await session.requestHitTestSource({space:vs}); }catch(e){}
     try{ await navigator.wakeLock.request('screen'); }catch(e){}
     if(!landmarker) loadModel();
   }else{
-    inXR=false; scene.background=new THREE.Color(0x0a1220); placing=true;
+    inXR=false; placing=true; boardSet=false; board.visible=false;
+    try{
+      const stream=await navigator.mediaDevices.getUserMedia({audio:false,
+        video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
+      vid.srcObject=stream; await vid.play();
+      mirror=stream.getVideoTracks()[0].getSettings().facingMode!=='environment';
+      vid.style.transform=mirror?'scaleX(-1)':''; vid.style.display='block';
+      camMode=true; scene.background=null; renderer.setClearColor(0x000000,0);
+      try{ await navigator.wakeLock.request('screen'); }catch(e){}
+      try{ if(typeof DeviceOrientationEvent!=='undefined'&&DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); }catch(e){}
+      if(!landmarker) loadModel();
+    }catch(e){ camMode=false; scene.background=new THREE.Color(0x0a1220); }
   }
   $('start').style.display='none'; ov.style.display='block'; ui();
   renderer.setAnimationLoop(loop);
 }
-$('go').addEventListener('click',start);
+$('go').addEventListener('click',()=>start(false));
+$('go2').addEventListener('click',()=>start(true));
+{ const e=new THREE.Euler(), q1=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2), q0=new THREE.Quaternion(), zz=new V3(0,0,1), D=Math.PI/180;
+  addEventListener('deviceorientation',ev=>{
+    if(ev.alpha==null) return;
+    e.set(ev.beta*D,ev.alpha*D,-ev.gamma*D,'YXZ'); camQ.setFromEuler(e).multiply(q1)
+      .multiply(q0.setFromAxisAngle(zz,-((screen.orientation&&screen.orientation.angle)||0)*D));
+    hasGyro=true;
+  }); }
 window.__air={get bricks(){return bricks;},get strokes(){return strokes;},get balls(){return balls;}};
 </script>
 </body>
